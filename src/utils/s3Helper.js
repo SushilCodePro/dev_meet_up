@@ -2,6 +2,7 @@ import {
   PutObjectCommand,
   GetObjectCommand,
   HeadObjectCommand,
+  DeleteObjectCommand,    // ← added for oversized file cleanup
 } from "@aws-sdk/client-s3";
 import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
 import { s3Client, S3_BUCKET } from "../config/s3.js";
@@ -64,4 +65,18 @@ export const getS3ObjectBuffer = async ({ key }) => {
   const response = await s3Client.send(command);
   const bytes = await response.Body.transformToByteArray();
   return Buffer.from(bytes);
+};
+
+/**
+ * Deletes an object from S3.
+ * Used by s3Webhook to remove oversized PDFs that passed the pre-signed URL
+ * step but exceed our 5 MB limit when Lambda reports the actual size.
+ */
+export const deleteS3Object = async ({ key }) => {
+  const command = new DeleteObjectCommand({
+    Bucket: S3_BUCKET,
+    Key: key,
+  });
+
+  return s3Client.send(command);
 };

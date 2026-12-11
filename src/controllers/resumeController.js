@@ -1,14 +1,14 @@
 import crypto from "crypto";
 import Resume from "../models/resumeModel.js";
 import redisClient from "../config/redis.js";
-// Disabled temporarily while testing S3 upload + download flow only
-// import { enqueueResumeProcessing } from "../jobs/resumeQueue.js";
+import { enqueueResumeProcessing } from "../jobs/resumeQueue.js";
 import { createAppError } from "../utils/AppError.js";
 import { catchAsync } from "../utils/catchAsync.js";
 import {
   createUploadPresignedUrl,
   createDownloadPresignedUrl,
   getS3ObjectMetadata,
+  deleteS3Object,          // ← new: to delete oversized PDFs
 } from "../utils/s3Helper.js";
 
 const MAX_RESUME_BYTES = 5 * 1024 * 1024; // 5 MB
@@ -117,12 +117,11 @@ export const confirmResumeUpload = catchAsync(async (req, res, next) => {
   await resume.save();
 
   await invalidateResumeCache(userId);
-  // Disabled temporarily while testing S3 upload + download flow only
-  // await enqueueResumeProcessing({
-  //   resumeId: resume._id.toString(),
-  //   userId,
-  //   s3Key: resume.s3Key,
-  // });
+  await enqueueResumeProcessing({
+    resumeId: resume._id.toString(),
+    userId,
+    s3Key: resume.s3Key,
+  });
 
   res.status(200).json({
     message: "Resume upload confirmed and queued for processing",
@@ -183,4 +182,85 @@ export const getLatestResume = catchAsync(async (req, res, next) => {
     resume: resumeData,
     downloadUrl,
   });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// POST /user/resume/s3-webhook   (called by Lambda — NO verifyToken)
+//
+// Lambda sends:  { s3Key: "resumes/userId/uuid.pdf", size: 102400 }
+// Header:        x-lambda-secret: <LAMBDA_WEBHOOK_SECRET from .env>
+//
+// Flow:
+//  1. Validate shared secret header
+//  2. Find Resume in MongoDB by s3Key
+//  3. If size > 5 MB → delete from S3 + mark FAILED
+//  4. If already QUEUED/PROCESSING/READY → skip (idempotent)
+//  5. Mark QUEUED + save size → invalidate Redis → enqueue BullMQ job
+// ─────────────────────────────────────────────────────────────────────────────
+export const s3Webhook = catchAsync(async (req, res, next) => {
+  // ── 1. Shared-secret auth (replaces JWT for machine-to-machine calls) ──────
+  const incomingSecret = req.headers["x-lambda-secret"];
+  if (!incomingSecret || incomingSecret !== process.env.LAMBDA_WEBHOOK_SECRET) {
+    return next(createAppError("Unauthorized", 401));
+  }
+
+  // ── 2. Parse body sent by Lambda ──────────────────────────────────────────
+  const { s3Key, size } = req.body;
+
+  if (!s3Key || typeof s3Key !== "string") {
+    return next(createAppError("s3Key is required", 400));
+  }
+
+  const fileSize = Number(size) || 0;
+
+  // ── 3. Find the Resume record in MongoDB ──────────────────────────────────
+  //   Lambda knows the s3Key from the S3 event — that's our link back to MongoDB
+  const resume = await Resume.findOne({ s3Key });
+
+  if (!resume) {
+    // S3 key doesn't match any resume record — probably a stray upload, ignore
+    console.warn(`[s3Webhook] No resume record found for s3Key=${s3Key}`);
+    return res.status(200).json({ message: "No matching resume record — skipped" });
+  }
+
+  const userId = resume.userId.toString();
+
+  // ── 4. Oversized file? Delete from S3 + mark FAILED ──────────────────────
+  if (fileSize > MAX_RESUME_BYTES) {
+    await deleteS3Object({ key: s3Key });          // remove bad file from S3
+
+    resume.status = "FAILED";
+    resume.failureReason = `File size ${fileSize} bytes exceeds 5 MB limit`;
+    await resume.save();
+
+    await invalidateResumeCache(userId);
+
+    console.warn(`[s3Webhook] Oversized PDF deleted: ${s3Key} (${fileSize} bytes)`);
+    return res.status(200).json({ message: "Oversized file deleted and marked FAILED" });
+  }
+
+  // ── 5. Idempotency guard — already past PENDING_UPLOAD? skip ─────────────
+  //   This handles the case where /confirm was also called (double-trigger)
+  if (["QUEUED", "PROCESSING", "READY"].includes(resume.status)) {
+    console.info(`[s3Webhook] Resume ${resume._id} already ${resume.status} — skipping`);
+    return res.status(200).json({ message: `Already ${resume.status} — skipped` });
+  }
+
+  // ── 6. Mark QUEUED + persist file size ───────────────────────────────────
+  resume.fileSizeBytes = fileSize;
+  resume.status = "QUEUED";
+  await resume.save();
+
+  // ── 7. Bust Redis cache so next poll returns fresh QUEUED status ──────────
+  await invalidateResumeCache(userId);
+
+  // ── 8. Push job onto BullMQ → resumeWorker will pick it up ───────────────
+  await enqueueResumeProcessing({
+    resumeId: resume._id.toString(),
+    userId,
+    s3Key,
+  });
+
+  console.info(`[s3Webhook] Resume ${resume._id} queued for processing`);
+  res.status(200).json({ message: "Resume queued for processing", resumeId: resume._id });
 });

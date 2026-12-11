@@ -1,8 +1,13 @@
+import 'dotenv/config';
 import Redis from 'ioredis';
 
+const host = process.env.REDIS_HOST || '127.0.0.1';
+const port = process.env.REDIS_PORT ? parseInt(process.env.REDIS_PORT) : 6379;
+console.log(`BullMQ Redis target: ${host}:${port}`);
+
 const redisConnection = new Redis({
-    host: process.env.REDIS_HOST || '127.0.0.1',
-    port: process.env.REDIS_PORT ? parseInt(process.env.REDIS_PORT) : 6379,
+    host,
+    port,
     password: process.env.REDIS_PASS || undefined,
     username: process.env.REDIS_USER || 'default',
     maxRetriesPerRequest: null, // Required by BullMQ
