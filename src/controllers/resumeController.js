@@ -10,6 +10,9 @@ import {
   getS3ObjectMetadata,
   deleteS3Object,          // ← new: to delete oversized PDFs
 } from "../utils/s3Helper.js";
+import { createCloudinaryUploadSignature } from "../utils/cloudinaryHelper.js";
+
+const useCloudinary = () => process.env.STORAGE_PROVIDER === "cloudinary";
 
 const MAX_RESUME_BYTES = 5 * 1024 * 1024; // 5 MB
 const URL_EXPIRY_SECONDS = 300; // 5 minutes
@@ -71,6 +74,19 @@ export const requestResumeUploadUrl = catchAsync(async (req, res, next) => {
     status: "PENDING_UPLOAD",
   });
 
+  if (useCloudinary()) {
+    const cloudinaryUpload = createCloudinaryUploadSignature({ publicId: s3Key });
+    return res.status(201).json({
+      message: "Signed Cloudinary upload payload generated",
+      duplicate: false,
+      provider: "cloudinary",
+      resumeId: resume._id,
+      s3Key,
+      cloudinaryUpload,
+      expiresIn: URL_EXPIRY_SECONDS,
+    });
+  }
+
   const uploadUrl = await createUploadPresignedUrl({
     key: s3Key,
     contentType,
@@ -80,6 +96,7 @@ export const requestResumeUploadUrl = catchAsync(async (req, res, next) => {
   res.status(201).json({
     message: "Pre-signed upload URL generated",
     duplicate: false,
+    provider: "s3",
     resumeId: resume._id,
     s3Key,
     uploadUrl,
@@ -97,23 +114,37 @@ export const confirmResumeUpload = catchAsync(async (req, res, next) => {
     return next(createAppError("Resume record not found", 404));
   }
 
-  let metadata;
-  try {
-    metadata = await getS3ObjectMetadata({ key: resume.s3Key });
-  } catch (err) {
-    if (err?.name === "NotFound" || err?.$metadata?.httpStatusCode === 404) {
-      return next(createAppError("File has not been uploaded to S3 yet", 400));
-    }
-    throw err;
-  }
+  let size = 0;
 
-  const size = metadata.ContentLength || 0;
-  if (size <= 0 || size > MAX_RESUME_BYTES) {
-    return next(createAppError("Uploaded PDF must be between 1 byte and 5 MB", 400));
+  if (useCloudinary()) {
+    const { secureUrl, bytes } = req.body || {};
+    if (!secureUrl || typeof secureUrl !== "string") {
+      return next(createAppError("secureUrl is required for Cloudinary confirm", 400));
+    }
+    size = Number(bytes) || 0;
+    if (size <= 0 || size > MAX_RESUME_BYTES) {
+      return next(createAppError("Uploaded PDF must be between 1 byte and 5 MB", 400));
+    }
+    resume.fileUrl = secureUrl;
+  } else {
+    let metadata;
+    try {
+      metadata = await getS3ObjectMetadata({ key: resume.s3Key });
+    } catch (err) {
+      if (err?.name === "NotFound" || err?.$metadata?.httpStatusCode === 404) {
+        return next(createAppError("File has not been uploaded to S3 yet", 400));
+      }
+      throw err;
+    }
+
+    size = metadata.ContentLength || 0;
+    if (size <= 0 || size > MAX_RESUME_BYTES) {
+      return next(createAppError("Uploaded PDF must be between 1 byte and 5 MB", 400));
+    }
   }
 
   resume.fileSizeBytes = size;
-  resume.status = "QUEUED";
+  resume.status = "QUEUED"; // Mark in DB - QUEUED 
   await resume.save();
 
   await invalidateResumeCache(userId);
@@ -170,10 +201,14 @@ export const getLatestResume = catchAsync(async (req, res, next) => {
   // Always sign a fresh 5-min downloadUrl so cached records never carry expired S3 URLs
   let downloadUrl = null;
   if (["QUEUED", "PROCESSING", "READY"].includes(resumeData.status)) {
-    downloadUrl = await createDownloadPresignedUrl({
-      key: resumeData.s3Key,
-      expiresIn: URL_EXPIRY_SECONDS,
-    });
+    if (resumeData.fileUrl) {
+      downloadUrl = resumeData.fileUrl;
+    } else {
+      downloadUrl = await createDownloadPresignedUrl({
+        key: resumeData.s3Key,
+        expiresIn: URL_EXPIRY_SECONDS,
+      });
+    }
   }
 
   res.status(200).json({

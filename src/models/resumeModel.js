@@ -13,6 +13,10 @@ const resumeSchema = new mongoose.Schema(
       required: true,
       unique: true,
     },
+    fileUrl: {
+      type: String,
+      default: "",
+    },
     sha256: {
       type: String,
       trim: true,

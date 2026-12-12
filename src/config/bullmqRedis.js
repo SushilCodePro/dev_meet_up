@@ -1,25 +1,29 @@
+
 import 'dotenv/config';
 import Redis from 'ioredis';
 
-const host = process.env.REDIS_HOST || '127.0.0.1';
-const port = process.env.REDIS_PORT ? parseInt(process.env.REDIS_PORT) : 6379;
+const host = process.env.REDIS_HOST;
+const port = Number(process.env.REDIS_PORT || 6379);
+
 console.log(`BullMQ Redis target: ${host}:${port}`);
 
 const redisConnection = new Redis({
     host,
     port,
-    password: process.env.REDIS_PASS || undefined,
     username: process.env.REDIS_USER || 'default',
-    maxRetriesPerRequest: null, // Required by BullMQ
+    password: process.env.REDIS_PASS,
+    // tls: {},
+    maxRetriesPerRequest: null,
+
     retryStrategy: (times) => {
-        // Exponential backoff retry strategy up to 3 seconds
         return Math.min(times * 500, 3000);
     },
-    enableOfflineQueue: true // Required for BullMQ worker stability during temporary disconnects
+
+    enableOfflineQueue: true
 });
 
 redisConnection.on('connect', () => {
-    console.log('BullMQ connected to Redis via ioredis successfully');
+    console.log('BullMQ connected to Redis Cloud successfully');
 });
 
 redisConnection.on('error', (err) => {
@@ -27,4 +31,3 @@ redisConnection.on('error', (err) => {
 });
 
 export default redisConnection;
-

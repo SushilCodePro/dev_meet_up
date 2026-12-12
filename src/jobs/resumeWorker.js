@@ -5,6 +5,7 @@ import redisClient from "../config/redis.js";
 import Resume from "../models/resumeModel.js";
 import User from "../models/userModel.js";
 import { getS3ObjectBuffer } from "../utils/s3Helper.js";
+import { getCloudinaryBuffer } from "../utils/cloudinaryHelper.js";
 import { extractResumeInsights } from "../utils/resumeParser.js";
 
 async function invalidateUserCaches(userId) {
@@ -23,14 +24,17 @@ export const resumeWorker = new Worker(
     console.log(`[resumeWorker] Processing job ${job.id} for resume ${resumeId}`);
 
     // 1. Mark PROCESSING in MongoDB
-    await Resume.findByIdAndUpdate(resumeId, {
-      status: "PROCESSING",
-      errorMessage: "",
-    });
+    const resumeDoc = await Resume.findByIdAndUpdate(
+      resumeId,
+      { status: "PROCESSING", errorMessage: "" },
+      { new: true }
+    );
     await invalidateUserCaches(userId);
 
-    // 2. Download PDF from S3 (uses S3 VPC Gateway Endpoint on AWS)
-    const pdfBuffer = await getS3ObjectBuffer({ key: s3Key });
+    // 2. Download PDF (from Cloudinary URL if present, else S3)
+    const pdfBuffer = resumeDoc?.fileUrl
+      ? await getCloudinaryBuffer({ url: resumeDoc.fileUrl, publicId: s3Key })
+      : await getS3ObjectBuffer({ key: s3Key });
 
     // 3. Extract text from PDF
     const { text } = await extractText(new Uint8Array(pdfBuffer), {
