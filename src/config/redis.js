@@ -1,30 +1,35 @@
+
+import 'dotenv/config';
 import { createClient } from 'redis';
 
 const client = createClient({
     username: process.env.REDIS_USER || 'default',
-    password: process.env.REDIS_PASS || undefined,
+    password: process.env.REDIS_PASS,
+
     socket: {
-        host: process.env.REDIS_HOST || '127.0.0.1',
-        port: process.env.REDIS_PORT ? parseInt(process.env.REDIS_PORT) : 6379,
+        host: process.env.REDIS_HOST,
+        port: Number(process.env.REDIS_PORT || 6379),
+        // tls: true,
+
         reconnectStrategy: (retries) => {
             if (retries > 3) {
-                return false; // Stop retrying after 3 attempts in local dev
+                return false;
             }
             return 1000;
         }
     }
 });
 
-client.on('error', err => {
-    // Suppress spammy log outputs when Redis is offline in local dev environment
+client.on('error', (err) => {
+    console.error('Redis Client Error:', err.message);
 });
 
 (async () => {
     try {
         await client.connect();
-        console.log('Redis connected successfully');
+        console.log('Redis Cloud connected successfully');
     } catch (err) {
-        console.warn('Redis connection disabled or offline:', err.message);
+        console.error('Redis connection failed:', err.message);
     }
 })();
 

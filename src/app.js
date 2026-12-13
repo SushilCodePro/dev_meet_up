@@ -7,14 +7,18 @@ import authRoutes from "./routes/authRoutes.js";
 import profileRoutes from "./routes/profileRoutes.js";
 import connectionRoutes from "./routes/connectionRoutes.js";
 import connectDB from "./config/db.js";
+import mongoose from "mongoose";
 import redisClient from "./config/redis.js";
 import cors from "cors";
 import helmet from "helmet";
 import feedRoute from "./routes/feedRoute.js";
 import refreshRoute from "./routes/refreshRoute.js";
+import resumeRoutes from "./routes/resumeRoutes.js";
 
-// Initialize Background Workers
-import { emailWorker } from './jobs/emailWorker.js';
+// Background workers run in a separate process (`npm run worker`) by default.
+// Set RUN_WORKERS_IN_API=true only for single-process local development.
+let emailWorker;
+let resumeWorker;
 
 
 const app = express();
@@ -29,6 +33,21 @@ app.use(cors({
 app.use(express.json());
 app.use(cookieParser());
 
+// Health check endpoint for AWS ALB Target Group
+app.get("/health", (req, res) => {
+  const isDbConnected = mongoose.connection.readyState === 1;
+  const isRedisConnected = Boolean(redisClient?.isReady);
+  const statusCode = isDbConnected ? 200 : 503;
+
+  res.status(statusCode).json({
+    status: isDbConnected ? "ok" : "degraded",
+    uptime: process.uptime(),
+    db: isDbConnected ? "connected" : "disconnected",
+    redis: isRedisConnected ? "connected" : "disconnected",
+    timestamp: new Date().toISOString(),
+  });
+});
+
 // Debug route to test Sentry
 app.get("/debug-sentry", function mainHandler(req, res) {
   throw new Error("Sentry Test Error from dev-meet-up!");
@@ -38,6 +57,7 @@ app.get("/debug-sentry", function mainHandler(req, res) {
 app.use("/user/auth", authRoutes);
 app.use("/user/auth/refresh", refreshRoute);
 app.use("/user/profile", profileRoutes);
+app.use("/user/resume", resumeRoutes);
 app.use("/user/request", connectionRoutes);
 app.use("/user", feedRoute);
 
@@ -72,8 +92,14 @@ async function InitializeConnection() {
     await connectDB();
     console.log("DB and Redis Connected");
 
-    app.listen(process.env.PORT, () => {
-      console.log(`Server is running on port ${process.env.PORT}`);
+    if (process.env.RUN_WORKERS_IN_API === "true") {
+      ({ emailWorker } = await import("./jobs/emailWorker.js"));
+      ({ resumeWorker } = await import("./jobs/resumeWorker.js"));
+    }
+
+    const PORT = process.env.PORT || 3000;
+    app.listen(PORT, () => {
+      console.log(`Server is running on port ${PORT}`);
     });
   }
   catch (err) {
@@ -89,7 +115,11 @@ async function gracefulShutdown() {
   console.log('Shutting down gracefully...');
   if (emailWorker) {
     await emailWorker.close();
-    console.log('BullMQ Worker closed');
+    console.log('Email BullMQ Worker closed');
+  }
+  if (resumeWorker) {
+    await resumeWorker.close();
+    console.log('Resume BullMQ Worker closed');
   }
   process.exit(0);
 }
